@@ -15,6 +15,35 @@ consistent a *binary bottleneck* is inserted at the cut for every input:
 
 ``latent_bits=32`` stores the real activations (no bottleneck), for an iso-memory ablation.
 
+Adaptation on task 1 (``adapt_tasks=1``, as in AdaptThenSLDA): the lower part is NOT frozen at
+the start. During task 1 the whole network trains (only what the caller left trainable, e.g.
+``feature[adapt_from_block:]``); at the end of task 1 ``feature[0 .. cut_block-1]`` is frozen for
+good, the bottleneck scale is computed on the adapted lower part and the buffer is filled.
+The stored latents stay valid because nothing below the cut changes afterwards.
+``adapt_bottleneck`` decides what the upper part sees during task 1:
+- "ste": the 1-bit bottleneck is already active, with a straight-through estimator (forward
+  sign(h) * scale, backward identity) so the lower part still receives gradients; the scale
+  is the per-channel mean |h| of the batch (an exponential moving average in eval mode).
+  The upper part learns on the same quantized input it will see from task 2 on.
+- "none": no bottleneck during task 1 (real activations), the switch happens at task 2.
+With ``adapt_tasks=0`` (default) the lower part must be frozen before building the optimizer
+(``freeze_lower_layers``), as in the original method.
+
+Latent augmentation (applied to every replayed batch, not to the stored buffer): the buffer
+holds one fixed view per sample, image augmentation is not available on latents. Options
+(all off by default, they can be combined):
+- ``latent_hflip``: horizontal flip of the spatial maps with probability 0.5 per sample;
+- ``latent_shift = k``: random translation of up to k cells per axis (replicate padding,
+  then random crop back to the original size), like the pad + crop on images;
+- ``latent_bit_noise = p``: each stored bit is flipped with probability p (sign flip of
+  the value; for 32-bit latents the sign of the value is flipped).
+``latent_aug_current=True`` (default) applies the same augmentation, in training mode only, to
+the latents of the current batch at the cut (inside the bottleneck hook). Without it only
+buffer samples are augmented, and the augmentation itself becomes a cue that separates old
+classes (always augmented) from new ones (always clean): at test time old-class images give
+clean latents and are classified as new classes. Stored latents, the stored DER logits and
+evaluation never see augmentation (they are computed in eval mode).
+
 The buffer is class balanced: after each task every seen class keeps
 ``capacity // seen_classes`` latents (random subset). The number of latents follows from a
 memory budget, by default the one of the image Replay (2000 x 3 x 32 x 32 bytes).
@@ -65,6 +94,34 @@ def freeze_lower_layers(model: nn.Module, cut_block: int) -> None:
             param.requires_grad = block >= cut_block
 
 
+def freeze_below(model: nn.Module, cut_block: int) -> None:
+    """Freeze ``feature[0 .. cut_block-1]`` without touching the blocks above
+    (unlike ``freeze_lower_layers``, it does not re-enable parameters frozen elsewhere)."""
+    for block in model.feature[:cut_block]:
+        for param in block.parameters():
+            param.requires_grad = False
+
+
+def augment_latents(h: torch.Tensor, hflip: bool = False, shift: int = 0, bit_noise: float = 0.0) -> torch.Tensor:
+    """Augmentation of a batch of decoded latents (B, C, H, W), one random draw per sample."""
+    batch = h.shape[0]
+    if hflip:
+        flip = torch.rand(batch, device=h.device) < 0.5
+        h = torch.where(flip.view(-1, 1, 1, 1), h.flip(-1), h)
+    if shift > 0:
+        height, width = h.shape[-2:]
+        padded = F.pad(h, (shift, shift, shift, shift), mode="replicate")
+        oy = torch.randint(0, 2 * shift + 1, (batch,), device=h.device)
+        ox = torch.randint(0, 2 * shift + 1, (batch,), device=h.device)
+        rows = oy.view(-1, 1) + torch.arange(height, device=h.device)  # (B, H)
+        cols = ox.view(-1, 1) + torch.arange(width, device=h.device)  # (B, W)
+        b = torch.arange(batch, device=h.device).view(-1, 1, 1)
+        h = padded.permute(0, 2, 3, 1)[b, rows[:, :, None], cols[:, None, :]].permute(0, 3, 1, 2)
+    if bit_noise > 0:
+        h = torch.where(torch.rand_like(h) < bit_noise, -h, h)
+    return h.contiguous()
+
+
 class BinaryLatentReplayPlugin(SupervisedPlugin):
     def __init__(
         self,
@@ -78,10 +135,30 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
         balanced_ft_lr: float = 1e-4,
         slda_head: bool = False,
         slda_shrinkage: float = 1e-2,
+        adapt_tasks: int = 0,
+        adapt_bottleneck: str = "ste",
+        latent_hflip: bool = False,
+        latent_shift: int = 0,
+        latent_bit_noise: float = 0.0,
+        latent_aug_current: bool = True,
     ):
         super().__init__()
         if latent_bits not in (1, 32):
             raise ValueError("latent_bits must be 1 or 32")
+        if adapt_tasks not in (0, 1):
+            raise ValueError("adapt_tasks must be 0 or 1 (later tasks would invalidate the stored latents)")
+        if adapt_bottleneck not in ("ste", "none"):
+            raise ValueError("adapt_bottleneck must be 'ste' or 'none'")
+        if not 0.0 <= latent_bit_noise < 0.5:
+            raise ValueError("latent_bit_noise must be in [0, 0.5)")
+        self.adapt_tasks = adapt_tasks
+        self.adapt_bottleneck = adapt_bottleneck
+        self.latent_hflip = latent_hflip
+        self.latent_shift = latent_shift
+        self.latent_bit_noise = latent_bit_noise
+        self.latent_aug_current = latent_aug_current
+        self._adapting = adapt_tasks > 0  # True until the end of task 1
+        self._ema_scale: torch.Tensor | None = None  # STE scale used in eval mode during task 1
         self.cut_block = cut_block
         self.latent_bits = latent_bits
         self.memory_bytes = memory_bytes
@@ -93,6 +170,7 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
         self.slda_head = slda_head
         self.slda_shrinkage = slda_shrinkage
         self._train_head: dict[str, torch.Tensor] | None = None  # fc trained with the loss
+        self.extra_bytes_per_latent = 0  # memory per latent beyond the latent itself (see DERLatentPlugin)
 
         self.scale: torch.Tensor | None = None  # per-channel scale of the bottleneck
         self.capacity: int | None = None  # number of latents that fit the budget
@@ -125,8 +203,48 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
             return (h >= 0).cpu()  # 1 bit per value
         return h.detach().float().cpu()
 
-    def _bottleneck_hook(self, _module, _inputs, output):
-        return torch.where(output >= 0, 1.0, -1.0) * self.scale.to(output.device)
+    def _aug_on_current(self, module) -> bool:
+        return module.training and self.latent_aug_current and (
+            self.latent_hflip or self.latent_shift > 0 or self.latent_bit_noise > 0)
+
+    def _bottleneck_hook(self, module, _inputs, output):
+        out = torch.where(output >= 0, 1.0, -1.0) * self.scale.to(output.device)
+        return self._augment(out) if self._aug_on_current(module) else out
+
+    def _aug_hook(self, module, _inputs, output):
+        """32-bit latents (no bottleneck): augmentation of the current batch only."""
+        return self._augment(output) if self._aug_on_current(module) else output
+
+    def _ste_hook(self, module, _inputs, output):
+        """Task-1 bottleneck: forward sign(h) * scale, backward identity."""
+        if module.training or self._ema_scale is None:
+            scale = output.detach().abs().mean(dim=(0, 2, 3), keepdim=True)
+            if module.training:
+                self._ema_scale = scale if self._ema_scale is None else 0.9 * self._ema_scale + 0.1 * scale
+        else:
+            scale = self._ema_scale.to(output.device)
+        quantized = torch.where(output >= 0, 1.0, -1.0) * scale
+        out = output + (quantized - output).detach()
+        return self._augment(out) if self._aug_on_current(module) else out
+
+    def _augment(self, h: torch.Tensor) -> torch.Tensor:
+        return augment_latents(h, self.latent_hflip, self.latent_shift, self.latent_bit_noise)
+
+    def _replay_latents(self, idx: torch.Tensor, device: torch.device) -> torch.Tensor:
+        """Decoded and augmented buffer latents for the replay batch ``idx``."""
+        return self._augment(self._decode(self.buffer_x[idx], device))
+
+    def _finish_adaptation(self, strategy) -> None:
+        """End of task 1 with adapt_tasks=1: freeze below the cut, then the usual setup."""
+        if not self._adapting:
+            return
+        self._adapting = False
+        if self._hook is not None:  # STE hook of task 1
+            self._hook.remove()
+            self._hook = None
+        freeze_below(strategy.model, self.cut_block)
+        print(f"[BinaryLatentReplay] adaptation done: feature[0..{self.cut_block - 1}] frozen from now on")
+        self._setup(strategy)
 
     @staticmethod
     def _loader(dataset, batch_size: int):
@@ -151,10 +269,12 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
 
         values_per_latent = math.prod(shape)
         bytes_per_latent = values_per_latent * self.latent_bits / 8
-        self.capacity = int(self.memory_bytes // bytes_per_latent)
+        self.capacity = int(self.memory_bytes // (bytes_per_latent + self.extra_bytes_per_latent))
         if self.latent_bits == 1:
             self.scale = (abs_sum / count).view(1, -1, 1, 1).cpu()
             self._hook = model.feature[self.cut_block - 1].register_forward_hook(self._bottleneck_hook)
+        elif self.latent_aug_current:
+            self._hook = model.feature[self.cut_block - 1].register_forward_hook(self._aug_hook)
         print(
             f"[BinaryLatentReplay] cut after feature.{self.cut_block - 1}, latent shape "
             f"{tuple(shape)}, {self.latent_bits} bit -> {bytes_per_latent:.0f} B/latent, "
@@ -162,7 +282,16 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
         )
 
     def before_training_exp(self, strategy, *args, **kwargs):
-        if self.capacity is None:
+        if self._adapting:
+            if self._hook is None:
+                cut = strategy.model.feature[self.cut_block - 1]
+                if self.latent_bits == 1 and self.adapt_bottleneck == "ste":
+                    self._hook = cut.register_forward_hook(self._ste_hook)
+                elif self.latent_aug_current:  # no bottleneck on task 1: augmentation only
+                    self._hook = cut.register_forward_hook(self._aug_hook)
+            print(f"[BinaryLatentReplay] task 1: adapting the network below the cut "
+                  f"(bottleneck: {self.adapt_bottleneck if self.latent_bits == 1 else 'none'})")
+        elif self.capacity is None:
             self._setup(strategy)
         if self._train_head is not None:  # fc back to the trained head, not the LDA one
             restore_head(getattr(strategy.model, self.classifier_name), self._train_head)
@@ -173,7 +302,7 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
             return
         batch_mem = self.batch_size_mem or strategy.train_mb_size
         idx = torch.randint(len(self.buffer_y), (batch_mem,))
-        h = self._decode(self.buffer_x[idx], strategy.device)
+        h = self._replay_latents(idx, strategy.device)
         y = self.buffer_y[idx].to(strategy.device)
         loss_mem = F.cross_entropy(self._upper(strategy.model, h), y)
         batch_cur = strategy.mb_y.shape[0]
@@ -182,6 +311,7 @@ class BinaryLatentReplayPlugin(SupervisedPlugin):
     # ------------------------------------------------------------------ buffer update
     @torch.no_grad()
     def after_training_exp(self, strategy, *args, **kwargs):
+        self._finish_adaptation(strategy)
         model = strategy.model
         device = strategy.device
         was_training = model.training

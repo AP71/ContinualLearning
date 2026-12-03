@@ -12,6 +12,8 @@ Statistics (mean ± sample standard deviation over the available seeds):
   - Final BWT            : Class-IL backward transfer after the last task
   - Class-IL after task 1: accuracy after the first task (initial plasticity)
   - Total bit flips      : bits changed over the whole sequence, in millions and in % of binary bits
+  - Extra memory (MB)    : state kept between tasks besides the model (buffer, copies, statistics),
+                           estimated from the method and its folder name (analyzer/memory_model.py)
 JOINT, linear probe and SLDA appear as reference rows (only the available columns).
 
 Example:
@@ -33,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from analyzer.memory_model import estimate, estimate_reference  # noqa: E402
 from cl.results_layout import RESULTS_ROOT, experiment_dirs  # noqa: E402
 
 OUTPUT_DIR = ROOT / "analyzer" / "comparison_plots"
@@ -46,7 +49,9 @@ COLUMNS = [
     ("cil_task1", "Class-IL after task 1 (%)", 2, "desc"),
     ("flips_m", "Total bit flips (M)", 2, "asc"),
     ("flips_pct", "Bit flips (% of bits)", 2, "asc"),
+    ("mem_mb", "Extra memory (MB)", 2, "asc"),
 ]
+NO_STD = {"mem_mb"}  # estimated, not measured: no standard deviation
 
 
 # ----------------------------------------------------------------------------- data
@@ -105,6 +110,7 @@ def _sequential_row(group: str, folder: Path, payload: dict[str, Any]) -> dict[s
                 flips_pct.append(100 * total / float(run["total_binary_bits"]))
     if not cil_final:
         return None
+    memory = estimate(group, folder.name)
     return {
         "group": group,
         "run": _run_label(folder.name),
@@ -118,6 +124,8 @@ def _sequential_row(group: str, folder: Path, payload: dict[str, Any]) -> dict[s
         "cil_task1": _stat(cil_task1),
         "flips_m": _stat(flips_m),
         "flips_pct": _stat(flips_pct),
+        "mem_mb": (memory[0], 0.0) if memory else None,
+        "mem_note": memory[1] if memory else "",
     }
 
 
@@ -149,6 +157,14 @@ def _reference_rows(folder: Path, payload: dict[str, Any]) -> list[dict[str, Any
     return []
 
 
+def _with_memory(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    for row in rows:
+        memory = estimate_reference(row["run"])
+        row["mem_mb"] = (memory[0], 0.0) if memory else None
+        row["mem_note"] = memory[1] if memory else ""
+    return rows
+
+
 def collect_rows(results_root: Path = RESULTS_ROOT) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for folder in experiment_dirs(results_root):
@@ -161,7 +177,7 @@ def collect_rows(results_root: Path = RESULTS_ROOT) -> list[dict[str, Any]]:
             if row:
                 rows.append(row)
         else:
-            rows.extend(_reference_rows(folder, payload))
+            rows.extend(_with_memory(_reference_rows(folder, payload)))
     # best run per method (final Class-IL)
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -179,22 +195,26 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
         writer = csv.writer(handle, delimiter=";")
         header = ["Method", "Run", "Seeds", "Best"]
         for key, title, _, _ in COLUMNS:
-            header += [title, f"{title} std"]
-        writer.writerow(header)
+            header += [title] if key in NO_STD else [title, f"{title} std"]
+        writer.writerow(header + ["Memory note"])
         for row in rows:
             line = [row["group"], row["run"], row["seeds"], "yes" if row.get("best") else ""]
             for key, _, decimals, _ in COLUMNS:
                 value = row.get(key)
-                line += [f"{value[0]:.{decimals}f}", f"{value[1]:.{decimals}f}"] if value else ["", ""]
-            writer.writerow(line)
+                if key in NO_STD:
+                    line += [f"{value[0]:.{decimals}f}" if value else ""]
+                else:
+                    line += [f"{value[0]:.{decimals}f}", f"{value[1]:.{decimals}f}"] if value else ["", ""]
+            writer.writerow(line + [row.get("mem_note", "")])
 
 
-def _cell(value: tuple[float, float] | None, decimals: int, seeds: int) -> str:
+def _cell(value: tuple[float, float] | None, decimals: int, seeds: int, show_std: bool = True, title: str = "") -> str:
     if not value or value[0] is None:
         return '<td class="num empty" data-v="">–</td>'
     mean, std = value
-    std_html = f'<span class="std">± {std:.{decimals}f}</span>' if seeds > 1 else ""
-    return f'<td class="num" data-v="{mean:.6f}">{mean:.{decimals}f}{std_html}</td>'
+    std_html = f'<span class="std">± {std:.{decimals}f}</span>' if seeds > 1 and show_std else ""
+    tip = f' title="{html.escape(title)}"' if title else ""
+    return f'<td class="num" data-v="{mean:.6f}"{tip}>{mean:,.{decimals}f}{std_html}</td>'
 
 
 def write_html(rows: list[dict[str, Any]], path: Path) -> None:
@@ -210,7 +230,9 @@ def write_html(rows: list[dict[str, Any]], path: Path) -> None:
                  f'<td data-v="{html.escape(row["run"])}" title="{html.escape(row["folder"])}">'
                  f'{star}{html.escape(row["run"])}</td>',
                  f'<td class="num" data-v="{row["seeds"]}">{row["seeds"]}</td>']
-        cells += [_cell(row.get(key), decimals, row["seeds"]) for key, _, decimals, _ in COLUMNS]
+        cells += [_cell(row.get(key), decimals, row["seeds"], key not in NO_STD,
+                        row.get("mem_note", "") if key == "mem_mb" else "")
+                  for key, _, decimals, _ in COLUMNS]
         body.append(f'<tr class="{" ".join(classes)}">{"".join(cells)}</tr>')
 
     page = TEMPLATE.replace("{{HEAD}}", "".join(head_cells)).replace("{{BODY}}", "\n".join(body))
@@ -272,7 +294,8 @@ TEMPLATE = """<!DOCTYPE html>
 </table>
 </div>
 <p class="legend">★ / highlighted row: best run of the method by final Class-IL. Italic rows: references, not continual learning methods.
-Task-IL is reported as an indicator only. Bit flips (% of bits): bits changed over the whole sequence relative to the binary bits of the network.</p>
+Task-IL is reported as an indicator only. Bit flips (% of bits): bits changed over the whole sequence relative to the binary bits of the network.
+Extra memory: state kept between tasks besides the model (4.16 MB), estimated from the code (hover a cell for the breakdown), not measured.</p>
 <script>
 (function () {
   const table = document.getElementById("t");

@@ -191,61 +191,56 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
                         verdict(r)])
 
 
-def _legend_below(ax, offset: float) -> None:
-    """Legenda sotto l'asse x su tutta la larghezza (come accuracy_vs_classes)."""
+_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*", "p", "h", "H", "8", "<", ">"]
+
+
+def _legend_below(ax) -> None:
+    """Legenda sotto l'asse x, su tutta la larghezza (come accuracy_vs_classes)."""
     handles, labels = ax.get_legend_handles_labels()
-    ax.legend(
-        handles,
-        labels,
-        loc="upper center",
-        bbox_to_anchor=(0.0, offset, 1.0, 0.0),
-        mode="expand",
-        ncol=min(4, max(1, len(labels))),
-        frameon=False,
-        fontsize=9,
-        borderaxespad=0.0,
-    )
+    ax.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.0, -0.14, 1.0, 0.0), mode="expand",
+              ncol=min(4, max(1, len(labels))), frameon=False, fontsize=9, borderaxespad=0.0)
 
 
 def plot_per_task(rows: list[dict[str, Any]], path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(10, 5.5))
-    for row in rows:
+    fig, ax = plt.subplots(figsize=(10, 6))
+    for idx, row in enumerate(rows):
         s = row["summary"]
         label = _label(row)
         if row["is_joint"]:
             ax.axhline(s["r_final"][0], ls="--", lw=1.2, color="gray", label=f"{label} (final)")
             continue
         x = np.arange(len(s["curve_mean"]))
-        ax.plot(x, s["curve_mean"], marker="o", ms=3, label=label)
-        ax.fill_between(x, s["curve_mean"] - s["curve_std"], s["curve_mean"] + s["curve_std"], alpha=0.15)
+        (line,) = ax.plot(x, s["curve_mean"], marker=_MARKERS[idx % len(_MARKERS)], ms=6, lw=2, label=label)
+        ax.fill_between(x, s["curve_mean"] - s["curve_std"], s["curve_mean"] + s["curve_std"],
+                        alpha=0.15, color=line.get_color())
     for y, ls in ((NEGLIGIBLE, ":"), (NOTABLE, "-.")):
         ax.axhline(y, ls=ls, lw=0.8, color="black", alpha=0.5)
     ax.set_xlabel("Checkpoint (0 = initial, t = after task t)")
     ax.set_ylabel(r"$\|W-\mu\|_t \,/\, \|W-\mu\|_0$  (all binary layers)")
     ax.set_title("Latent weight norm growth (Adam: effective lr ∝ 1 / ratio)")
     ax.grid(alpha=0.3)
-    _legend_below(ax, -0.12)
+    _legend_below(ax)
     fig.tight_layout()
     fig.savefig(path, dpi=160, bbox_inches="tight")
     plt.close(fig)
 
 
 def plot_per_layer(rows: list[dict[str, Any]], path: Path) -> None:
-    fig, ax = plt.subplots(figsize=(13, 5.5))
+    fig, ax = plt.subplots(figsize=(13, 6))
     names = rows[0]["summary"]["layer_names"]
-    for row in rows:
+    for idx, row in enumerate(rows):
         s = row["summary"]
         if s["layer_names"] != names:
             print(f"  [plot layer] {row['run']}: layer diversi, saltato")
             continue
-        ax.plot(range(len(names)), s["layer_final"], marker="o", ms=3,
+        ax.plot(range(len(names)), s["layer_final"], marker=_MARKERS[idx % len(_MARKERS)], ms=6, lw=1.5,
                 ls="--" if row["is_joint"] else "-", label=_label(row))
     ax.set_xticks(range(len(names)))
     ax.set_xticklabels([_short_layer(n) for n in names], rotation=90, fontsize=7)
     ax.set_ylabel(r"$\|W-\mu\|_{final} \,/\, \|W-\mu\|_0$")
     ax.set_title("Latent norm growth per binary layer (end of sequence)")
     ax.grid(alpha=0.3)
-    _legend_below(ax, -0.32)  # più in basso: sotto le etichette dei layer ruotate
+    _legend_below(ax)
     fig.tight_layout()
     fig.savefig(path, dpi=160, bbox_inches="tight")
     plt.close(fig)

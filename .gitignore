@@ -8,3 +8,6 @@ inference/models/
 *.json
 *.txt
 __pycache__/
+*.svg
+*.csv
+*.html
