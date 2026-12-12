@@ -23,6 +23,14 @@ WEIGHT_ALIGNING = False  # Weight Aligning delle righe di fc a fine task
 BALANCED_FT_EPOCHS = 10  # >0: fine-tuning bilanciato di fc sul buffer a fine task
 BALANCED_FT_LR = 1e-4
 CLASSIFIER = "fc"
+SUFFIX = (
+    f"_{CUT_BLOCK}"
+    + ("_32bit" if LATENT_BITS == 32 else "")
+    + ("_wa" if WEIGHT_ALIGNING else "")
+    + ("_balanced" if BALANCED_FT_EPOCHS else "")
+    + (f"_e{BALANCED_FT_EPOCHS}" if BALANCED_FT_EPOCHS and BALANCED_FT_EPOCHS != 10 else "")
+    + (f"_lr{BALANCED_FT_LR:g}" if BALANCED_FT_EPOCHS and BALANCED_FT_LR != 1e-4 else "")
+)
 
 
 def build_optimizer(model, cfg):
@@ -45,4 +53,4 @@ def build_strategy(common_args, cfg):
 
 
 if __name__ == "__main__":
-    run_method("BinaryLatentReplay", build_optimizer, build_strategy, seeds=SEEDS)
+    run_method("BinaryLatentReplay", build_optimizer, build_strategy, suffix=SUFFIX, seeds=SEEDS)

@@ -59,6 +59,21 @@ l'accuratezza su 10 classi va facilmente in parità), come r di RanPAC (con
 dipende dalle feature. ``fecam_cov="diag"`` tiene solo le
 varianze (0.8 MB invece di ~420 MB per 100 classi). Richiede ``adapt_tasks <= 1``.
 
+``fecam_cov="lowrank"``: covarianza condivisa più una correzione di rango ``fecam_rank`` per classe.
+La matrice condivisa A è la media delle covarianze (regolarizzate) delle classi del task 1 e resta
+fissa; con S = A^(-1/2), ogni classe tiene gli r autovettori di S Σ_c S - I con gli autovalori
+positivi più grandi (gli autovalori negativi vengono soprattutto dalle direzioni in cui Σ_c è solo
+shrinkage: 450 campioni in 1024 dimensioni), quindi Σ_c ≈ A^(1/2) (I + V diag(m) Vᵀ) A^(1/2) e
+d_c = ‖S(z - μ_c)‖² - Σ_k m_k/(1+m_k) (v_kᵀ S(z - μ_c))².
+Ogni classe viene compressa una volta, quando arriva, e si tengono solo S, le medie sbiancate, V e
+m: 1024² + C·(1024·(r+1) + r) float32, 17.7 MB con r = 32 (contro ~420 MB della versione piena).
+
+``flip_tta=True`` (solo FeCAM): le statistiche usano anche le immagini specchiate e in valutazione i
+logit sono la media su immagine originale e specchiata (forward hook sul modello: due passate del
+backbone per immagine). Shrink e normalizzazione si scelgono comunque sulle sole immagini originali,
+così un'immagine e la sua copia specchiata non finiscono su lati diversi dell'hold-out.
+Il checkpoint salva solo la testa: ricaricato senza il plugin, il modello valuta senza flip.
+
 ``StreamingLDA`` e le funzioni di questo modulo sono riusate dal binary latent replay
 con testa SLDA (avalanche_plugin/binary_latent_replay.py).
 """
@@ -74,6 +89,8 @@ from avalanche.core import SupervisedPlugin
 from torch import nn
 from torch.utils.data import DataLoader, Subset
 from torchvision import transforms
+
+from avalanche_plugin.utils import RemappedSubset
 
 LOGGER = logging.getLogger("split_cifar100")
 
@@ -111,9 +128,10 @@ def clean_experience_dataset(experience, eval_transform=EVAL_TRANSFORM, tag: str
     ]
     base = copy.copy(subset.dataset)  # copia superficiale: cambia solo la transform
     base.transform = eval_transform
-    clean = Subset(base, [subset.indices[i] for i in indices])
+    mapping = getattr(experience.origin_stream.benchmark, "class_mapping", None) or list(range(100))
+    clean = RemappedSubset(base, [subset.indices[i] for i in indices], mapping)
     expected = set(int(c) for c in experience.classes_in_this_experience)
-    found = {int(base.targets[subset.indices[i]]) for i in indices}
+    found = set(clean.targets)
     if found != expected:
         raise RuntimeError(f"classi del dataset pulito {sorted(found)} != {sorted(expected)}")
     return clean
@@ -246,27 +264,35 @@ def tukey(x: torch.Tensor, beta: float) -> torch.Tensor:
     return x if beta == 1 else torch.sign(x) * x.abs().pow(beta)
 
 
-def fecam_stats(x: torch.Tensor, cov: str, shrink: float, norm_cov: bool, shrink_off: float = 0.0,
-                eps: float = 1e-8):
-    """Media e precisione (inversa della covarianza regolarizzata) di una classe, in float64."""
+def fecam_covariance(x: torch.Tensor, shrink: float, norm_cov: bool, shrink_off: float = 0.0,
+                     eps: float = 1e-8) -> tuple[torch.Tensor, torch.Tensor]:
+    """Media e covarianza piena regolarizzata (prima dell'inversione) di una classe."""
     mu = x.mean(0)
     centered = x - mu
-    if cov == "diag":
-        var = centered.pow(2).sum(0) / max(x.shape[0] - 1, 1)
-        var = var + shrink * var.mean()
-        if norm_cov:  # matrice di correlazione diagonale = identità: distanza euclidea
-            var = torch.ones_like(var)
-        return mu, 1.0 / var.clamp_min(eps)
     dim = x.shape[1]
     sigma = centered.T @ centered / max(x.shape[0] - 1, 1)
     if shrink > 0 or shrink_off > 0:
-        eye = torch.eye(dim, dtype=sigma.dtype)
+        eye = torch.eye(dim, dtype=sigma.dtype, device=sigma.device)
         v1 = sigma.diagonal().mean()
         v2 = (sigma.sum() - sigma.diagonal().sum()) / (dim * (dim - 1))
         sigma = sigma + shrink * v1 * eye + shrink_off * v2 * (1 - eye)
     if norm_cov:
         sd = sigma.diagonal().clamp_min(eps).sqrt()
         sigma = sigma / (sd[:, None] * sd[None, :])
+    return mu, sigma
+
+
+def fecam_stats(x: torch.Tensor, cov: str, shrink: float, norm_cov: bool, shrink_off: float = 0.0,
+                eps: float = 1e-8):
+    """Media e precisione (inversa della covarianza regolarizzata) di una classe, in float64."""
+    if cov == "diag":
+        mu = x.mean(0)
+        var = (x - mu).pow(2).sum(0) / max(x.shape[0] - 1, 1)
+        var = var + shrink * var.mean()
+        if norm_cov:  # matrice di correlazione diagonale = identità: distanza euclidea
+            var = torch.ones_like(var)
+        return mu, 1.0 / var.clamp_min(eps)
+    mu, sigma = fecam_covariance(x, shrink, norm_cov, shrink_off, eps)
     try:
         precision = torch.cholesky_inverse(torch.linalg.cholesky(sigma))
     except RuntimeError:  # non definita positiva per errori numerici
@@ -316,10 +342,29 @@ def select_fecam_shrink(z: torch.Tensor, labels: torch.Tensor, cov: str, norm_co
     return best
 
 
-class FeCAMHead(nn.Module):
-    """Testa FeCAM: logit_c = -1/2 (z - μ_c)ᵀ P_c (z - μ_c) + bias_c,  z = Tukey(x)."""
+def lowrank_whitening(sigmas: list[torch.Tensor]) -> torch.Tensor:
+    """S = A^(-1/2), con A la media delle covarianze date (float64)."""
+    values, vectors = torch.linalg.eigh(torch.stack(sigmas).mean(0))
+    return (vectors * values.clamp_min(1e-12).rsqrt()) @ vectors.T
 
-    def __init__(self, base: nn.Linear, dim: int, cov: str = "full", tukey_beta: float = 0.5):
+
+def lowrank_correction(sigma: torch.Tensor, whiten: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gli r autovettori di S Σ S - I con autovalore positivo più grande e i coefficienti m/(1+m)."""
+    identity = torch.eye(sigma.shape[0], dtype=sigma.dtype, device=sigma.device)
+    values, vectors = torch.linalg.eigh(whiten @ sigma @ whiten - identity)
+    top = values.topk(rank).indices
+    m = values[top].clamp_min(0.0)
+    return vectors[:, top], m / (1 + m)
+
+
+class FeCAMHead(nn.Module):
+    """Testa FeCAM: logit_c = -1/2 (z - μ_c)ᵀ P_c (z - μ_c) + bias_c,  z = Tukey(x).
+
+    Con cov="lowrank" ``means`` contiene le medie sbiancate S μ_c e la distanza è calcolata nello
+    spazio sbiancato u = S z (vedi la docstring del modulo).
+    """
+
+    def __init__(self, base: nn.Linear, dim: int, cov: str = "full", tukey_beta: float = 0.5, rank: int = 32):
         super().__init__()
         self.weight = base.weight  # inutilizzati, come in RanPACHead
         self.bias = base.bias
@@ -329,15 +374,31 @@ class FeCAMHead(nn.Module):
         self.tukey_beta = tukey_beta
         n = base.out_features
         self.register_buffer("means", torch.zeros(n, dim))
-        self.register_buffer("precision", torch.zeros(n, dim, dim) if cov == "full" else torch.zeros(n, dim))
+        if cov == "lowrank":
+            self.register_buffer("whiten", torch.zeros(dim, dim))
+            self.register_buffer("basis", torch.zeros(n, dim, rank))
+            self.register_buffer("coef", torch.zeros(n, rank))
+        else:
+            self.register_buffer("precision", torch.zeros(n, dim, dim) if cov == "full" else torch.zeros(n, dim))
         self.register_buffer("seen", torch.zeros(n, dtype=torch.bool))
+
+    def _lowrank_distances(self, z: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+        u = z @ self.whiten
+        means, basis, coef = self.means[idx], self.basis[idx], self.coef[idx]
+        base = u.pow(2).sum(1, keepdim=True) - 2 * u @ means.T + means.pow(2).sum(1)[None]
+        proj = torch.einsum("bd,cdr->bcr", u, basis) - torch.einsum("cd,cdr->cr", means, basis)[None]
+        return base - (proj.pow(2) * coef[None]).sum(2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = tukey(x.float(), self.tukey_beta)
         out = self.bias.expand(z.shape[0], -1).clone()
         idx = self.seen.nonzero().squeeze(1)
         if idx.numel():
-            out[:, idx] = out[:, idx] - 0.5 * fecam_distances(z, self.means[idx], self.precision[idx])
+            if self.cov == "lowrank":
+                dist = self._lowrank_distances(z, idx)
+            else:
+                dist = fecam_distances(z, self.means[idx], self.precision[idx])
+            out[:, idx] = out[:, idx] - 0.5 * dist
         return out
 
 
@@ -450,14 +511,21 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
         fecam_shrink: float | None = None,
         fecam_shrink_off: float = 0.0,
         fecam_norm_cov: bool | None = True,
+        fecam_rank: int = 32,
+        flip_tta: bool = False,
     ):
         super().__init__()
         if head not in ("slda", "ranpac", "fecam"):
             raise ValueError("head deve essere 'slda', 'ranpac' oppure 'fecam'")
         if head in ("ranpac", "fecam") and adapt_tasks > 1:
             raise ValueError(f"head='{head}' richiede adapt_tasks <= 1 (statistiche non trasportabili)")
-        if fecam_cov not in ("full", "diag"):
-            raise ValueError("fecam_cov deve essere 'full' oppure 'diag'")
+        if fecam_cov not in ("full", "diag", "lowrank"):
+            raise ValueError("fecam_cov deve essere 'full', 'diag' oppure 'lowrank'")
+        if flip_tta and head != "fecam":
+            raise ValueError("flip_tta è supportato solo con head='fecam'")
+        self.fecam_rank = fecam_rank
+        self.flip_tta = flip_tta
+        self._tta_busy = False  # True durante l'estrazione delle feature e dentro l'hook
         self.fecam_cov = fecam_cov
         self.fecam_tukey = fecam_tukey
         self.fecam_shrink = fecam_shrink
@@ -517,7 +585,8 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
             self._train_head = save_head(classifier)
         if task + 1 >= self.adapt_tasks:
             self._freeze(strategy.model)  # dopo l'ultimo task di adattamento il backbone è definitivo
-        features, labels = self._extract(strategy, self._clean_dataset(strategy.experience))
+        dataset = self._clean_dataset(strategy.experience)
+        features, labels = self._extract(strategy, dataset)
         if self._old_features is not None:
             weight, bias, drift, residual = fit_linear_drift(self._old_features, features, self.drift_ridge)
             self.lda.transport(weight, bias)
@@ -529,7 +598,8 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
             self._update_ranpac(strategy, classifier, features, labels)
             return
         if self.head == "fecam":
-            self._update_fecam(strategy, classifier, features, labels)
+            flipped = self._extract(strategy, dataset, flip=True)[0] if self.flip_tta else None
+            self._update_fecam(strategy, classifier, features, labels, flipped)
             return
         self.lda.update(features, labels)
         n_total = self.lda.write(classifier, self.shrinkage, self.unseen_bias)
@@ -560,31 +630,68 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
               f"r={self.readout.ridge:g}, dim feature={features.shape[1]}")
 
     @torch.no_grad()
-    def _update_fecam(self, strategy, classifier, features, labels) -> None:
+    def _update_fecam(self, strategy, classifier, features, labels, flipped=None) -> None:
         if not isinstance(classifier, FeCAMHead):  # primo task: sostituisce fc
-            head = FeCAMHead(classifier, features.shape[1], self.fecam_cov, self.fecam_tukey).to(strategy.device)
+            head = FeCAMHead(classifier, features.shape[1], self.fecam_cov, self.fecam_tukey,
+                             self.fecam_rank).to(strategy.device)
             setattr(strategy.model, self.classifier_name, head)
             classifier = head
+            if self.flip_tta:
+                strategy.model.register_forward_hook(self._flip_hook)
         z = tukey(features.double(), self.fecam_tukey)
         if self.fecam_shrink is None or self.fecam_norm_cov is None:  # primo task: scelta con hold-out
             grid_norm = self.fecam_norm_cov
             if self.fecam_shrink is not None:  # solo la normalizzazione da scegliere
                 print("[AdaptThenSLDA/FeCAM] shrink fissato, scelgo solo norm_cov")
-            shrink, self.fecam_norm_cov = select_fecam_shrink(z, labels, self.fecam_cov, grid_norm,
+            select_cov = "full" if self.fecam_cov == "lowrank" else self.fecam_cov
+            shrink, self.fecam_norm_cov = select_fecam_shrink(z, labels, select_cov, grid_norm,
                                                               self.fecam_shrink_off)
             if self.fecam_shrink is None:
                 self.fecam_shrink = shrink
-        for c in labels.unique().tolist():
-            mu, precision = fecam_stats(z[labels == c], self.fecam_cov, self.fecam_shrink, self.fecam_norm_cov,
-                                        self.fecam_shrink_off)
-            classifier.means[c] = mu.to(classifier.means)
-            classifier.precision[c] = precision.to(classifier.precision)
-            classifier.seen[c] = True
+        if flipped is not None:  # statistiche su entrambe le viste (dopo la scelta dello shrink)
+            z = torch.cat([z, tukey(flipped.double(), self.fecam_tukey)])
+            labels = torch.cat([labels, labels])
+        classes = labels.unique().tolist()
+        if self.fecam_cov == "lowrank":
+            self._update_lowrank(classifier, z, labels, classes)
+        else:
+            for c in classes:
+                mu, precision = fecam_stats(z[labels == c], self.fecam_cov, self.fecam_shrink, self.fecam_norm_cov,
+                                            self.fecam_shrink_off)
+                classifier.means[c] = mu.to(classifier.means)
+                classifier.precision[c] = precision.to(classifier.precision)
+                classifier.seen[c] = True
         classifier.bias.data.fill_(self.unseen_bias)
         classifier.bias.data[classifier.seen] = 0.0
         print(f"[AdaptThenSLDA] testa FeCAM: {int(classifier.seen.sum())} classi, covarianza {self.fecam_cov}, "
               f"tukey={self.fecam_tukey:g}, shrink={self.fecam_shrink:g}/{self.fecam_shrink_off:g}, "
-              f"norm_cov={self.fecam_norm_cov}")
+              f"norm_cov={self.fecam_norm_cov}" + (f", rango {self.fecam_rank}" if self.fecam_cov == "lowrank" else "")
+              + (", flip TTA" if self.flip_tta else ""))
+
+    def _update_lowrank(self, classifier: FeCAMHead, z: torch.Tensor, labels: torch.Tensor, classes: list[int]) -> None:
+        """Comprime le classi nuove; al primo task fissa anche la matrice condivisa."""
+        stats = {c: fecam_covariance(z[labels == c], self.fecam_shrink, self.fecam_norm_cov, self.fecam_shrink_off)
+                 for c in classes}
+        if not bool(classifier.seen.any()):
+            classifier.whiten.copy_(lowrank_whitening([sigma for _, sigma in stats.values()]).to(classifier.whiten))
+        whiten = classifier.whiten.double().cpu()
+        for c, (mu, sigma) in stats.items():
+            basis, coef = lowrank_correction(sigma, whiten, self.fecam_rank)
+            classifier.means[c] = (whiten @ mu).to(classifier.means)
+            classifier.basis[c] = basis.to(classifier.basis)
+            classifier.coef[c] = coef.to(classifier.coef)
+            classifier.seen[c] = True
+
+    def _flip_hook(self, module: nn.Module, inputs, output):
+        """In valutazione: media dei logit su immagine originale e specchiata."""
+        if module.training or self._tta_busy:
+            return None
+        self._tta_busy = True
+        try:
+            flipped = module(inputs[0].flip(-1))
+        finally:
+            self._tta_busy = False
+        return 0.5 * (output + flipped)
 
     def _block_scale(self, features: torch.Tensor, device) -> torch.Tensor:
         """Una scala per livello (1/RMS delle sue coordinate sul task 1), espansa per coordinata."""
@@ -613,7 +720,8 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
         return clean_experience_dataset(experience, self.eval_transform)
 
     @torch.no_grad()
-    def _extract(self, strategy, dataset) -> tuple[torch.Tensor, torch.Tensor]:
+    def _extract(self, strategy, dataset, flip: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Feature (input di fc, più eventuali blocchi) e etichette; con flip, delle immagini specchiate."""
         model = strategy.model
         classifier = getattr(model, self.classifier_name)
         captured: list[torch.Tensor] = []
@@ -624,11 +732,13 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
                 lambda _m, _i, out, b=b: pooled.__setitem__(b, pool_block(out))))
         was_training = model.training
         model.eval()
+        self._tta_busy = True  # l'hook del flip non deve duplicare le feature catturate
         feats, labels = [], []
         try:
             loader = DataLoader(dataset, batch_size=self.batch_size, shuffle=False, num_workers=self.num_workers)
             for batch in loader:
-                model(batch[0].to(strategy.device))
+                images = batch[0].to(strategy.device)
+                model(images.flip(-1) if flip else images)
                 parts = [pooled[b] for b in self.feature_blocks] + [captured.pop().float()]
                 self._part_dims = [p.shape[1] for p in parts]
                 feats.append(torch.cat(parts, dim=1).double().cpu())
@@ -637,4 +747,5 @@ class AdaptThenSLDAPlugin(SupervisedPlugin):
             for hook in hooks:
                 hook.remove()
             model.train(was_training)
+            self._tta_busy = False
         return torch.cat(feats), torch.cat(labels)

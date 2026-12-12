@@ -1,31 +1,29 @@
-"""Crescita della norma dei pesi latenti binari lungo la sequenza di task.
+"""Growth of the latent binary-weight norm along the task sequence.
 
-Perche' serve: nei conv binari di A&B-BNN (HardBinaryScaledStdConv2d) il forward vede solo
-z = (W - mu) / sigma, quindi conta la direzione di W e non la sua lunghezza. Il gradiente e'
-ortogonale a (W - mu), per cui ||W - mu|| puo' solo crescere, e un passo di Adam ruota W di
-circa lr / ||W - mu||. Se la norma cresce, la plasticita' cala da sola, qualunque sia il metodo.
+In the A&B-BNN binary convolutions (HardBinaryScaledStdConv2d) the forward pass only sees
+z = (W - mu) / sigma, so only the direction of W matters, not its length. The gradient is
+orthogonal to (W - mu), so ||W - mu|| can only grow, and an Adam step rotates W by roughly
+lr / ||W - mu||. A growing norm therefore lowers plasticity by itself, whatever the method.
 
-Per il miglior run di ogni metodo (stesso criterio di results_table: Final Class-IL piu' alto)
-e per il JOINT da checkpoint legge initial.h5, after_task_01.h5, ... di ogni seed e calcola,
-per ogni layer binario, la norma media dei filtri centrati ||W - mu_filtro||.
+For the best run of each method (same criterion as results_table: highest final Class-IL) and
+for JOINT, initial.h5, after_task_01.h5, ... of every seed are read and, for every binary layer,
+the mean norm of the centered filters ||W - mu_filter|| is computed.
 
-Rapporti riportati (r = norma / norma iniziale):
-  - r_start_last : norma all'inizio dell'ultimo task / norma all'inizio del task 1.
-                   Con Adam il lr effettivo dell'ultimo task e' circa lr / r_start_last.
-                   (JOINT: un solo task, si usa la norma finale.)
-  - r_final      : norma dopo l'ultimo task / norma iniziale.
+Reported ratios (r = norm / initial norm):
 
-Il calcolo per esperimento finisce in <esperimento>/latent_norms.json e viene saltato se il
-file esiste gia' (usa --force per rifarlo). Output comuni in analyzer/comparison_plots/:
-  - latent_norms.csv               tabella riassuntiva (separatore ;)
-  - latent_norms_per_task.png      norma globale relativa task per task, un metodo per linea
-  - latent_norms_per_layer.png     r_final per layer, un metodo per linea
+- r_start_last: norm at the start of the last task / norm at the start of task 1. With Adam the
+  effective learning rate of the last task is about lr / r_start_last (JOINT: final norm).
+- r_final: norm after the last task / initial norm.
 
-Uso (dalla root del repo):
-    python -m analyzer.latent_norms                  # miglior run di ogni metodo + JOINT
-    python -m analyzer.latent_norms --force          # ricalcola anche i JSON gia' presenti
-    python -m analyzer.latent_norms --all-runs       # tutti i run, non solo il migliore
-    python -m analyzer.latent_norms --include-random # aggiunge i run da inizializzazione random
+Per-experiment results go to <experiment>/latent_norms.json and are reused when present (use
+--force to recompute). Shared outputs in analyzer/comparison_plots/: latent_norms.csv,
+latent_norms_per_task.png and latent_norms_per_layer.png.
+
+Examples (from the repository root):
+    python -m analyzer.latent_norms
+    python -m analyzer.latent_norms --force
+    python -m analyzer.latent_norms --all-runs
+    python -m analyzer.latent_norms --include-random
 """
 from __future__ import annotations
 
@@ -38,30 +36,28 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import torch  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from analyzer.results_table import collect_rows  # noqa: E402
-from cl.results_layout import RESULTS_ROOT, find_experiment  # noqa: E402
-from utils.checkpoint_analysis import _default_binary_layer, _load_state_dict  # noqa: E402
+from analyzer.results_table import collect_rows
+from cl.results_layout import RESULTS_ROOT, find_experiment
+from utils.checkpoint_analysis import _default_binary_layer, _load_state_dict
 
 OUTPUT_DIR = ROOT / "analyzer" / "comparison_plots"
 JSON_NAME = "latent_norms.json"
 SCHEMA_VERSION = 1
 
-# soglie sul calo del lr effettivo (Adam: lr_eff ~ lr / r)
 NEGLIGIBLE, NOTABLE = 1.05, 1.30
 
 
-# ----------------------------------------------------------------------------- calcolo
 @torch.no_grad()
 def checkpoint_norms(path: Path) -> tuple[dict[str, float], float]:
-    """Norma media dei filtri centrati per layer binario, piu' la norma globale."""
+    """Return the mean centered-filter norm of every binary layer and the global norm."""
     state = _load_state_dict(path)
     layers: dict[str, float] = {}
     total_sq = 0.0
@@ -73,29 +69,31 @@ def checkpoint_norms(path: Path) -> tuple[dict[str, float], float]:
         layers[name] = float(per_filter.mean())
         total_sq += float(per_filter.pow(2).sum())
     if not layers:
-        raise ValueError(f"nessun layer binario in {path}")
+        raise ValueError(f"no binary layer in {path}")
     return layers, total_sq ** 0.5
 
 
 def checkpoint_chain(checkpoints: Path) -> list[Path]:
+    """Return [initial, after_task_01, ...], or an empty list if any part is missing."""
     initial = checkpoints / "initial.h5"
     tasks = sorted(checkpoints.glob("after_task_*.h5"))
     return [initial, *tasks] if initial.is_file() and tasks else []
 
 
 def analyze_experiment(exp: Path, force: bool) -> dict[str, Any] | None:
+    """Compute (or reload) the per-checkpoint norms of every seed of one experiment."""
     out_path = exp / JSON_NAME
     if out_path.is_file() and not force:
         data = json.loads(out_path.read_text(encoding="utf-8"))
         if data.get("schema_version") == SCHEMA_VERSION:
-            print("  -> gia' calcolato, letto da", JSON_NAME)
+            print(f"  -> already computed, read from {JSON_NAME}")
             return data
 
     seeds: dict[str, Any] = {}
     for seed_dir in sorted(d for d in exp.glob("seed*") if (d / "checkpoints").is_dir()):
         chain = checkpoint_chain(seed_dir / "checkpoints")
         if not chain:
-            print(f"    {seed_dir.name}: checkpoint incompleti, saltato")
+            print(f"    {seed_dir.name}: incomplete checkpoints, skipped")
             continue
         per_layer: dict[str, list[float]] = {}
         global_norm: list[float] = []
@@ -110,7 +108,7 @@ def analyze_experiment(exp: Path, force: bool) -> dict[str, Any] | None:
             "global": global_norm,
         }
         print(f"    {seed_dir.name}: {len(chain)} checkpoint, "
-              f"norma globale {global_norm[0]:.3f} -> {global_norm[-1]:.3f}")
+              f"global norm {global_norm[0]:.3f} -> {global_norm[-1]:.3f}")
     if not seeds:
         return None
 
@@ -119,20 +117,24 @@ def analyze_experiment(exp: Path, force: bool) -> dict[str, Any] | None:
     return data
 
 
-# ----------------------------------------------------------------------------- sintesi
 def _ratios(values: list[float]) -> np.ndarray:
+    """Return the values divided by the first one."""
     arr = np.asarray(values, dtype=float)
     return arr / arr[0]
 
 
+def _sample_std(values: list[float]) -> float:
+    """Return the sample standard deviation, or 0 for a single value."""
+    return float(np.std(values, ddof=1)) if len(values) > 1 else 0.0
+
+
 def summarize(data: dict[str, Any]) -> dict[str, Any]:
-    """Rapporti per seed, poi media e deviazione standard sui seed."""
+    """Compute the ratios per seed, then their mean and sample std across seeds."""
     curves, start_last, final, layer_final = [], [], [], []
     layer_names: list[str] | None = None
     for run in data["seeds"].values():
         r = _ratios(run["global"])
         curves.append(r)
-        # inizio ultimo task = checkpoint precedente all'ultimo; con un solo task si usa il finale
         start_last.append(r[-2] if len(r) > 2 else r[-1])
         final.append(r[-1])
         names = list(run["layers"])
@@ -144,13 +146,12 @@ def summarize(data: dict[str, Any]) -> dict[str, Any]:
     layer_final = np.asarray(layer_final)
     layer_mean = layer_final.mean(axis=0)
     worst = int(np.argmax(layer_mean))
-    std = (lambda x: float(np.std(x, ddof=1)) if len(x) > 1 else 0.0)
     return {
         "seeds": len(curves),
         "curve_mean": curves.mean(axis=0),
         "curve_std": curves.std(axis=0, ddof=1) if len(curves) > 1 else np.zeros(n_steps),
-        "r_start_last": (float(np.mean(start_last)), std(start_last)),
-        "r_final": (float(np.mean(final)), std(final)),
+        "r_start_last": (float(np.mean(start_last)), _sample_std(start_last)),
+        "r_final": (float(np.mean(final)), _sample_std(final)),
         "layer_names": layer_names,
         "layer_final": layer_mean,
         "worst_layer": (layer_names[worst], float(layer_mean[worst])),
@@ -158,29 +159,32 @@ def summarize(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def verdict(r: float) -> str:
+    """Classify the effective learning-rate drop implied by a norm ratio."""
     if r < NEGLIGIBLE:
-        return "trascurabile"
+        return "negligible"
     if r < NOTABLE:
-        return "da citare"
-    return "effetto reale"
+        return "worth mentioning"
+    return "real effect"
 
 
 def _label(row: dict[str, Any]) -> str:
+    """Return the legend label of a row, prefixed by its method when needed."""
     run, group = row["run"], row["group"]
     return run if run.lower().startswith(group.lower()) or group == "Reference" else f"{group} – {run}"
 
 
 def _short_layer(name: str) -> str:
+    """Return a compact layer name for axis labels."""
     return name.removeprefix("feature.").removesuffix(".weight").replace("binary_", "")
 
 
-# ----------------------------------------------------------------------------- output
 def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
+    """Write the summary table as a semicolon-separated CSV file."""
     with path.open("w", newline="", encoding="utf-8") as handle:
         w = csv.writer(handle, delimiter=";")
         w.writerow(["Method", "Run", "Seeds",
-                    "r_start_last", "r_start_last std", "Adam lr_eff ultimo task (%)",
-                    "r_final", "r_final std", "Layer max r_final", "r_final layer max", "Verdetto"])
+                    "r_start_last", "r_start_last std", "Adam lr_eff last task (%)",
+                    "r_final", "r_final std", "Layer max r_final", "r_final layer max", "Verdict"])
         for row in rows:
             s = row["summary"]
             r = s["r_start_last"][0]
@@ -195,13 +199,14 @@ _MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*", "p", "h", "H", "8", "<", ">"
 
 
 def _legend_below(ax) -> None:
-    """Legenda sotto l'asse x, su tutta la larghezza (come accuracy_vs_classes)."""
+    """Place the legend below the x axis across the full width."""
     handles, labels = ax.get_legend_handles_labels()
     ax.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.0, -0.14, 1.0, 0.0), mode="expand",
               ncol=min(4, max(1, len(labels))), frameon=False, fontsize=9, borderaxespad=0.0)
 
 
 def plot_per_task(rows: list[dict[str, Any]], path: Path) -> None:
+    """Plot the relative global norm after every task, one line per method."""
     fig, ax = plt.subplots(figsize=(10, 6))
     for idx, row in enumerate(rows):
         s = row["summary"]
@@ -226,12 +231,13 @@ def plot_per_task(rows: list[dict[str, Any]], path: Path) -> None:
 
 
 def plot_per_layer(rows: list[dict[str, Any]], path: Path) -> None:
+    """Plot r_final for every binary layer, one line per method."""
     fig, ax = plt.subplots(figsize=(13, 6))
     names = rows[0]["summary"]["layer_names"]
     for idx, row in enumerate(rows):
         s = row["summary"]
         if s["layer_names"] != names:
-            print(f"  [plot layer] {row['run']}: layer diversi, saltato")
+            print(f"  [plot layer] {row['run']}: different layers, skipped")
             continue
         ax.plot(range(len(names)), s["layer_final"], marker=_MARKERS[idx % len(_MARKERS)], ms=6, lw=1.5,
                 ls="--" if row["is_joint"] else "-", label=_label(row))
@@ -246,8 +252,8 @@ def plot_per_layer(rows: list[dict[str, Any]], path: Path) -> None:
     plt.close(fig)
 
 
-# ----------------------------------------------------------------------------- main
 def select_rows(all_runs: bool, include_random: bool) -> list[dict[str, Any]]:
+    """Select the best run of each method (or every run) plus JOINT."""
     selected = []
     for row in collect_rows(RESULTS_ROOT):
         folder = row["folder"].lower()
@@ -260,10 +266,11 @@ def select_rows(all_runs: bool, include_random: bool) -> list[dict[str, Any]]:
 
 
 def main() -> None:
+    """Command-line entry point."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--force", action="store_true", help="ricalcola anche se latent_norms.json esiste")
-    parser.add_argument("--all-runs", action="store_true", help="tutti i run, non solo il migliore per metodo")
-    parser.add_argument("--include-random", action="store_true", help="includi i run da init random")
+    parser.add_argument("--force", action="store_true", help="recompute even if latent_norms.json exists")
+    parser.add_argument("--all-runs", action="store_true", help="every run, not only the best per method")
+    parser.add_argument("--include-random", action="store_true", help="include runs from random initialization")
     args = parser.parse_args()
 
     rows = []
@@ -271,20 +278,20 @@ def main() -> None:
         exp = find_experiment(row["folder"])
         print(f"[{row['group']}] {row['folder']}")
         if exp is None:
-            print("  -> cartella non trovata, saltato")
+            print("  -> folder not found, skipped")
             continue
         try:
             data = analyze_experiment(exp, args.force)
-        except Exception as exc:  # continua con gli altri esperimenti
-            print(f"  -> ERRORE: {exc!r}")
+        except Exception as exc:
+            print(f"  -> ERROR: {exc!r}")
             continue
         if data is None:
-            print("  -> nessun checkpoint, saltato")
+            print("  -> no checkpoints, skipped")
             continue
         rows.append({**row, "summary": summarize(data)})
 
     if not rows:
-        raise SystemExit("Nessun esperimento con checkpoint trovato.")
+        raise SystemExit("No experiment with checkpoints found.")
     rows.sort(key=lambda r: (r["is_joint"], r["group"].lower()))
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -293,7 +300,7 @@ def main() -> None:
     plot_per_task(rows, OUTPUT_DIR / "latent_norms_per_task.png")
     plot_per_layer(rows, OUTPUT_DIR / "latent_norms_per_layer.png")
 
-    print(f"\n{'Metodo':16s}{'Run':42s}{'r_start_last':>14s}{'lr_eff':>9s}{'r_final':>10s}  verdetto")
+    print(f"\n{'Method':16s}{'Run':42s}{'r_start_last':>14s}{'lr_eff':>9s}{'r_final':>10s}  verdict")
     for row in rows:
         s = row["summary"]
         r = s["r_start_last"][0]

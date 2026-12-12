@@ -35,12 +35,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from analyzer.memory_model import estimate, estimate_reference  # noqa: E402
-from cl.results_layout import RESULTS_ROOT, experiment_dirs  # noqa: E402
+from analyzer.memory_model import estimate, estimate_reference
+from cl.results_layout import RESULTS_ROOT, experiment_dirs
 
 OUTPUT_DIR = ROOT / "analyzer" / "comparison_plots"
 
-# (key, header, decimals, initial sort order: "desc" when higher is better)
 COLUMNS = [
     ("cil_final", "Final Class-IL (%)", 2, "desc"),
     ("cil_avg", "Avg. incremental Class-IL (%)", 2, "desc"),
@@ -51,11 +50,11 @@ COLUMNS = [
     ("flips_pct", "Bit flips (% of bits)", 2, "asc"),
     ("mem_mb", "Extra memory (MB)", 2, "asc"),
 ]
-NO_STD = {"mem_mb"}  # estimated, not measured: no standard deviation
+NO_STD = {"mem_mb"}
 
 
-# ----------------------------------------------------------------------------- data
 def _read(path: Path) -> dict[str, Any] | None:
+    """Return the parsed JSON file, or None if it is missing or unreadable."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -63,12 +62,14 @@ def _read(path: Path) -> dict[str, Any] | None:
 
 
 def _matrix(values: Any) -> np.ndarray | None:
+    """Convert a nested list (None as NaN) into a float matrix, or None if empty."""
     if not isinstance(values, list) or not values:
         return None
     return np.array([[np.nan if v is None else v for v in row] for row in values], dtype=float)
 
 
 def _stat(values: list[float]) -> tuple[float, float] | None:
+    """Return (mean, sample std) of the finite values, or None if there are none."""
     values = [v for v in values if v is not None and np.isfinite(v)]
     if not values:
         return None
@@ -77,6 +78,7 @@ def _stat(values: list[float]) -> tuple[float, float] | None:
 
 
 def _run_label(folder_name: str) -> str:
+    """Turn an experiment folder name into a short run label."""
     text = folder_name.removeprefix("cifar100_avalanche_").removeprefix("cifar100_")
     for token in ("_checkpoint_resneta_3seeds", "_random_resneta_3seeds", "_resneta_3seeds"):
         if token in text:
@@ -87,6 +89,7 @@ def _run_label(folder_name: str) -> str:
 
 
 def _sequential_row(group: str, folder: Path, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Build the table row of a sequential run, or None if it has no class-incremental matrix."""
     seeds = payload.get("seeds")
     if not isinstance(seeds, dict) or not seeds:
         return None
@@ -130,6 +133,7 @@ def _sequential_row(group: str, folder: Path, payload: dict[str, Any]) -> dict[s
 
 
 def _reference_rows(folder: Path, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build the reference rows of a JOINT, linear probe or statistical heads experiment."""
     base = {"group": "Reference", "folder": folder.name, "kind": "reference"}
     experiment_type = str(payload.get("experiment_type", ""))
     seeds = payload.get("seeds") if isinstance(payload.get("seeds"), dict) else {}
@@ -158,6 +162,7 @@ def _reference_rows(folder: Path, payload: dict[str, Any]) -> list[dict[str, Any
 
 
 def _with_memory(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add the memory estimate to reference rows."""
     for row in rows:
         memory = estimate_reference(row["run"])
         row["mem_mb"] = (memory[0], 0.0) if memory else None
@@ -166,6 +171,7 @@ def _with_memory(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def collect_rows(results_root: Path = RESULTS_ROOT) -> list[dict[str, Any]]:
+    """Return one row per run and per reference, marking the best run of each method."""
     rows: list[dict[str, Any]] = []
     for folder in experiment_dirs(results_root):
         payload = _read(folder / "results.json")
@@ -178,7 +184,6 @@ def collect_rows(results_root: Path = RESULTS_ROOT) -> list[dict[str, Any]]:
                 rows.append(row)
         else:
             rows.extend(_with_memory(_reference_rows(folder, payload)))
-    # best run per method (final Class-IL)
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
         if row["kind"] == "run" and row.get("cil_final"):
@@ -189,8 +194,8 @@ def collect_rows(results_root: Path = RESULTS_ROOT) -> list[dict[str, Any]]:
     return rows
 
 
-# ----------------------------------------------------------------------------- output
 def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
+    """Write the table as a semicolon-separated CSV file."""
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle, delimiter=";")
         header = ["Method", "Run", "Seeds", "Best"]
@@ -209,6 +214,7 @@ def write_csv(rows: list[dict[str, Any]], path: Path) -> None:
 
 
 def _cell(value: tuple[float, float] | None, decimals: int, seeds: int, show_std: bool = True, title: str = "") -> str:
+    """Return one numeric HTML cell with mean, optional std and tooltip."""
     if not value or value[0] is None:
         return '<td class="num empty" data-v="">–</td>'
     mean, std = value
@@ -218,6 +224,7 @@ def _cell(value: tuple[float, float] | None, decimals: int, seeds: int, show_std
 
 
 def write_html(rows: list[dict[str, Any]], path: Path) -> None:
+    """Write the interactive HTML table."""
     head_cells = ['<th data-type="text">Method</th>', '<th data-type="text">Run</th>',
                   '<th data-type="num" data-default="desc">Seeds</th>']
     head_cells += [f'<th data-type="num" data-default="{order}">{html.escape(title)}</th>'
@@ -323,7 +330,7 @@ Extra memory: state kept between tasks besides the model (4.16 MB), estimated fr
     rows.sort((a, b) => {
       const va = value(a, sortCol), vb = value(b, sortCol);
       if (va === "" && vb === "") return 0;
-      if (va === "") return 1;            // missing values always last
+      if (va === "") return 1;
       if (vb === "") return -1;
       const cmp = type === "num" ? parseFloat(va) - parseFloat(vb) : va.localeCompare(vb, "en");
       return sortDir === "asc" ? cmp : -cmp;
@@ -359,6 +366,7 @@ Extra memory: state kept between tasks besides the model (4.16 MB), estimated fr
 
 
 def main() -> None:
+    """Command-line entry point: write the HTML and CSV tables."""
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     rows = collect_rows()
     if not rows:

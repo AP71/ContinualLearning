@@ -30,6 +30,7 @@ MODEL_IMAGENET = False
 
 
 def _is_binary(module: nn.Module, name: str) -> bool:
+    """Return True if the module is a binary layer, judged by its name or class."""
     return (
         "binary" in name.lower()
         or "bconv" in name.lower()
@@ -38,10 +39,12 @@ def _is_binary(module: nn.Module, name: str) -> bool:
 
 
 def _parameter_count(module: nn.Module) -> int:
+    """Return the number of parameters owned directly by the module."""
     return sum(parameter.numel() for parameter in module.parameters(recurse=False))
 
 
 def _shape_description(module: nn.Module) -> str:
+    """Return the shapes of the parameters owned directly by the module."""
     weights = [
         tuple(parameter.shape)
         for parameter in module.parameters(recurse=False)
@@ -50,6 +53,7 @@ def _shape_description(module: nn.Module) -> str:
 
 
 def _module_rows(model: nn.Module) -> list[tuple[str, nn.Module, int]]:
+    """Return (name, module, direct parameter count) for every module of the model."""
     rows = []
     for name, module in model.named_modules():
         if not name:
@@ -59,6 +63,7 @@ def _module_rows(model: nn.Module) -> list[tuple[str, nn.Module, int]]:
 
 
 def _format_report(model: nn.Module) -> str:
+    """Return the layer table followed by the module hierarchy as text."""
     rows = _module_rows(model)
     lines = [
         "Reactnet_A_Qaw - complete module listing",
@@ -85,10 +90,12 @@ def _format_report(model: nn.Module) -> str:
 
 
 def _dot_escape(value: str) -> str:
+    """Escape a string for use inside a Graphviz label."""
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _write_dot(model: nn.Module, output_path: Path) -> None:
+    """Write the module tree as a Graphviz DOT file."""
     lines = [
         "digraph Reactnet {",
         '  graph [rankdir=LR, bgcolor="white", nodesep=0.25, ranksep=0.8];',
@@ -144,18 +151,18 @@ def inspect_reactnet(
             )
         except FileNotFoundError:
             print(
-                "\nGraphviz 'dot' non trovato: il file .dot è stato comunque creato."
+                "\nGraphviz 'dot' not found: the .dot file was still written."
             )
             png_path = None
         except subprocess.CalledProcessError as error:
             raise RuntimeError(
-                f"Graphviz non ha generato il PNG: {error.stderr}"
+                f"Graphviz failed to generate the PNG: {error.stderr}"
             ) from error
 
-    print(f"\nReport salvato in: {text_path}")
-    print(f"Diagramma Graphviz salvato in: {dot_path}")
+    print(f"\nReport saved to: {text_path}")
+    print(f"Graphviz diagram saved to: {dot_path}")
     if png_path is not None:
-        print(f"Immagine salvata in: {png_path}")
+        print(f"Image saved to: {png_path}")
     return text_path, dot_path, png_path
 
 

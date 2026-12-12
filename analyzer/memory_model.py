@@ -1,16 +1,19 @@
-"""Stima della memoria che un metodo conserva tra un task e l'altro, oltre al modello (MB = 1e6 byte).
+"""Estimate of the memory a method keeps between tasks besides the model (MB = 1e6 bytes).
 
-Non è una misura: è calcolata dal gruppo di cl/results e dal nome della cartella, con le dimensioni
-del codice. Convenzioni:
-  - immagini del buffer a 8 bit (3x32x32 = 3072 B), come IMAGE_REPLAY_BYTES in binary_latent_replay.py
-    (Avalanche in RAM le tiene in float32, 4 volte tanto);
-  - logit del buffer DER in fp32 (100 x 4 B), quelli di der_latent in fp16;
-  - parametri e statistiche come nel codice (float32 per il modello, float64 per SLDA/RanPAC);
-  - la proiezione di RanPAC (1024 x D float32) non è contata: si rigenera dal seed.
-Il modello stesso (28.25M pesi a 1 bit + 157k parametri fp32) pesa 4.16 MB e non è incluso.
-Il training richiede inoltre i pesi latenti fp32 e i momenti di Adam: non contati, valgono per
-tutti i metodi che allenano i pesi binari.
+This is not a measurement: it is derived from the cl/results group and the folder name, with
+the sizes used in the code. Conventions:
+
+- buffer images at 8 bits (3x32x32 = 3072 B), as IMAGE_REPLAY_BYTES in binary_latent_replay.py
+  (Avalanche keeps them in RAM as float32, four times larger);
+- DER buffer logits in fp32 (100 x 4 B), der_latent logits in fp16;
+- parameters and statistics as in the code (float32 for the model, float64 for SLDA/RanPAC);
+- the RanPAC projection (1024 x D float32) is not counted: it is regenerated from the seed.
+
+The model itself (28.25M 1-bit weights + 157k fp32 parameters) takes 4.16 MB and is excluded.
+Training also needs fp32 latent weights and Adam moments: not counted, since they are the same
+for every method that trains the binary weights.
 """
+
 from __future__ import annotations
 
 import re
@@ -18,82 +21,92 @@ import re
 MB = 1e6
 NUM_TASKS = 10
 NUM_CLASSES = 100
-FEATURE_DIM = 1024  # ingresso di fc
-MODEL_PARAMS = 28_410_148  # binari + reali
-BINARY_PARAMS = 28_253_000  # pesi delle conv binarie (circa)
-MODEL_BYTES = 4.16e6  # modello binario: pesi a 1 bit + parametri reali fp32
+FEATURE_DIM = 1024
+MODEL_PARAMS = 28_410_148
+BINARY_PARAMS = 28_253_000
+MODEL_BYTES = 4.16e6
 FC_PARAMS = 102_500
 IMAGE_BYTES = 3 * 32 * 32
 MEM_SIZE = 2000
-BUFFER_BYTES = MEM_SIZE * IMAGE_BYTES  # 6.144 MB, anche budget dei buffer di latenti
-LOGIT_BYTES = NUM_CLASSES * 4  # logit fp32 per campione (DER)
-TASK_TRAIN_IMAGES = 4500  # 450 per classe x 10 classi (split di training)
-ADAPTER_PARAMS = 54_000  # per task, AdapterEnsemble (approssimato)
+BUFFER_BYTES = MEM_SIZE * IMAGE_BYTES
+LOGIT_BYTES = NUM_CLASSES * 4
+TASK_TRAIN_IMAGES = 4500
+ADAPTER_PARAMS = 54_000
 JOINT_DATASET_BYTES = 50_000 * IMAGE_BYTES
 
 
 def _ridge_bytes(dim: int) -> int:
-    """Gram (dim x dim) + prodotto incrociato (dim x classi), float64."""
+    """Return the bytes of a float64 Gram matrix (dim x dim) plus cross product (dim x classes)."""
     return 8 * dim * dim + 8 * dim * NUM_CLASSES
 
 
+def _atslda(name: str) -> tuple[float, str]:
+    """Return (MB, note) for an AdaptThenSLDA run, depending on its head and options."""
+    match = re.search(r"_ranpac(\d+)", name)
+    if match:
+        dim = int(match.group(1))
+        mb, note = _ridge_bytes(dim) / MB, f"RanPAC: G {dim}x{dim} float64 + cross statistics"
+    elif match := re.search(r"_fecam_lowrank(\d+)", name):
+        rank = int(match.group(1))
+        mb = (FEATURE_DIM * FEATURE_DIM + NUM_CLASSES * (FEATURE_DIM * (rank + 1) + rank)) * 4 / MB
+        note = f"FeCAM low-rank: shared whitening 1024x1024 + per-class mean and rank-{rank} correction (fp32)"
+    elif "_fecam" in name:
+        diagonal = "_diag" in name
+        per_class = FEATURE_DIM if diagonal else FEATURE_DIM * FEATURE_DIM
+        mb = NUM_CLASSES * (per_class + FEATURE_DIM) * 4 / MB
+        note = f"FeCAM: per-class mean + {'variances' if diagonal else '1024x1024 precision'} (fp32)"
+    elif "_ridge" in name:
+        mb, note = _ridge_bytes(FEATURE_DIM) / MB, f"ridge on {FEATURE_DIM}-d features (float64)"
+    else:
+        mb = (8 * FEATURE_DIM * FEATURE_DIM + 8 * FEATURE_DIM * NUM_CLASSES) / MB
+        note = f"SLDA: {FEATURE_DIM}x{FEATURE_DIM} covariance + class means (float64)"
+    if "_dlin" in name:
+        mb += TASK_TRAIN_IMAGES * FEATURE_DIM * 4 / MB
+        note += "; + features of one task for drift compensation"
+    if "_kd" in name:
+        mb += MODEL_PARAMS * 4 / MB
+        note += "; + teacher (model copy)"
+    return mb, note
+
+
 def estimate(group: str, folder: str) -> tuple[float, str] | None:
-    """(MB, nota) per una run sequenziale, oppure None se il metodo non è noto."""
+    """Return (MB, note) for a sequential run, or None if the method is not known."""
     name = folder.lower()
     if group in ("naive", "Freezing", "Metaplasticity"):
-        return 0.0, "nessuno stato oltre al modello"
+        return 0.0, "no state besides the model"
     if group == "CWR":
-        return FC_PARAMS * 4 / MB, "copia consolidata della testa fc (fp32)"
+        return FC_PARAMS * 4 / MB, "consolidated copy of the fc head (fp32)"
     if group == "LWF":
         if "_bin" in name:
-            return MODEL_BYTES / MB, "teacher binario (segni a 1 bit + parametri reali)"
-        return MODEL_PARAMS * 4 / MB, "copia del modello precedente (fp32)"
+            return MODEL_BYTES / MB, "binary teacher (1-bit signs + real parameters)"
+        return MODEL_PARAMS * 4 / MB, "copy of the previous model (fp32)"
     if group == "EWC":
         if "_bin" in name:
-            return (BINARY_PARAMS * 4 + BINARY_PARAMS / 8) / MB, "importanza dei bit (fp32) + segni salvati (1 bit)"
-        return 2 * NUM_TASKS * MODEL_PARAMS * 4 / MB, "10 copie dei parametri + 10 Fisher (fp32, modalità separate)"
+            return (BINARY_PARAMS * 4 + BINARY_PARAMS / 8) / MB, "bit importance (fp32) + stored signs (1 bit)"
+        return 2 * NUM_TASKS * MODEL_PARAMS * 4 / MB, "10 parameter copies + 10 Fisher matrices (fp32, separate mode)"
     if group in ("Replay", "ER_ACE"):
-        return BUFFER_BYTES / MB, f"{MEM_SIZE} immagini a 8 bit"
+        return BUFFER_BYTES / MB, f"{MEM_SIZE} 8-bit images"
     if group == "BLR":
-        return BUFFER_BYTES / MB, "buffer di latenti a 1 bit (stesso budget di Replay)"
+        return BUFFER_BYTES / MB, "1-bit latent buffer (same budget as Replay)"
     if group == "DER":
         if "latent" in name:
-            return BUFFER_BYTES / MB, "buffer di latenti + logit fp16 (stesso budget di Replay)"
-        return (MEM_SIZE * (IMAGE_BYTES + LOGIT_BYTES)) / MB, f"{MEM_SIZE} immagini a 8 bit + logit fp32"
+            return BUFFER_BYTES / MB, "latent buffer + fp16 logits (same budget as Replay)"
+        return MEM_SIZE * (IMAGE_BYTES + LOGIT_BYTES) / MB, f"{MEM_SIZE} 8-bit images + fp32 logits"
     if group == "AdapterEnsemble":
         match = re.search(r"_rp(\d+)", name)
         dim = int(match.group(1)) if match else 5000
         total = NUM_TASKS * _ridge_bytes(dim) + NUM_TASKS * ADAPTER_PARAMS * 4
-        return total / MB, f"{NUM_TASKS} teste RanPAC (G {dim}x{dim} float64) + adapter"
+        return total / MB, f"{NUM_TASKS} RanPAC heads (G {dim}x{dim} float64) + adapters"
     if group == "ATSLDA":
-        match = re.search(r"_ranpac(\d+)", name)
-        if match:
-            dim = int(match.group(1))
-            mb, note = _ridge_bytes(dim) / MB, f"RanPAC: G {dim}x{dim} float64 + statistiche incrociate"
-        elif "_fecam" in name:
-            per_class = FEATURE_DIM if "_diag" in name else FEATURE_DIM * FEATURE_DIM
-            mb = NUM_CLASSES * (per_class + FEATURE_DIM) * 4 / MB
-            note = f"FeCAM: media + {'varianze' if '_diag' in name else 'precisione 1024x1024'} per classe (fp32)"
-        elif "_ridge" in name:
-            mb, note = _ridge_bytes(FEATURE_DIM) / MB, f"ridge su feature {FEATURE_DIM}-d (float64)"
-        else:
-            mb = (8 * FEATURE_DIM * FEATURE_DIM + 8 * FEATURE_DIM * NUM_CLASSES) / MB
-            note = f"SLDA: covarianza {FEATURE_DIM}x{FEATURE_DIM} + medie per classe (float64)"
-        if "_dlin" in name:  # feature del task conservate per il trasporto lineare
-            mb += TASK_TRAIN_IMAGES * FEATURE_DIM * 4 / MB
-            note += "; + feature di un task per il drift"
-        if "_kd" in name:  # teacher = copia del modello
-            mb += MODEL_PARAMS * 4 / MB
-            note += "; + teacher (copia del modello)"
-        return mb, note
+        return _atslda(name)
     return None
 
 
 def estimate_reference(label: str) -> tuple[float, str] | None:
+    """Return (MB, note) for a reference row (SLDA or JOINT), or None."""
     text = label.lower()
     if "slda" in text:
-        mb, note = estimate("ATSLDA", "slda")
-        return mb, note
+        return estimate("ATSLDA", "slda")
     if "joint" in text and "probe" not in text:
-        return JOINT_DATASET_BYTES / MB, "intero training set (non è continual learning)"
+        return JOINT_DATASET_BYTES / MB, "whole training set (not continual learning)"
     return None

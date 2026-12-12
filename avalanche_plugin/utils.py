@@ -98,6 +98,51 @@ def create_model(initialization: str, device: torch.device, log: logging.Logger,
         log.info("Loaded %d compatible tensors from %s", len(compatible_state), checkpoint)
     return model.to(device)
 
+NUM_CLASSES = 100
+NATURAL_ORDER_SEEDS = (42,)
+
+
+def class_order_for_seed(seed: int, natural_order_seeds=NATURAL_ORDER_SEEDS) -> list[int]:
+    """Class order of Split CIFAR-100 for a seed.
+
+    Seeds in natural_order_seeds keep the natural order 0..99 (tasks 0-9, 10-19, ...); any other
+    seed gets a permutation drawn from np.random.RandomState(seed), so the order is reproducible
+    and independent of the global random state.
+    """
+    if seed in natural_order_seeds:
+        return list(range(NUM_CLASSES))
+    return np.random.RandomState(seed).permutation(NUM_CLASSES).tolist()
+
+
+class RemappedSubset(Subset):
+    """Subset whose labels are mapped to new ids (mapping[original] = new)."""
+
+    def __init__(self, dataset, indices, mapping):
+        super().__init__(dataset, list(indices))
+        self.mapping = list(mapping)
+        self.targets = [self.mapping[int(dataset.targets[i])] for i in self.indices]
+
+    def __getitem__(self, idx):
+        image, label = self.dataset[self.indices[idx]]
+        return image, self.mapping[int(label)]
+
+    def __getitems__(self, indices):
+        return [self[idx] for idx in indices]
+
+
+def remap_to_class_order(dataset, class_order):
+    """Whole dataset with labels renumbered so that class_order[k] becomes k.
+
+    With the natural order the dataset is returned unchanged.
+    """
+    if class_order is None or list(class_order) == list(range(NUM_CLASSES)):
+        return dataset
+    mapping = [0] * NUM_CLASSES
+    for new_id, original_id in enumerate(class_order):
+        mapping[int(original_id)] = new_id
+    return RemappedSubset(dataset, range(len(dataset)), mapping)
+
+
 class SubsetWithTargets(Subset):
     """
     Wrapper per Subset di PyTorch.
@@ -109,7 +154,7 @@ class SubsetWithTargets(Subset):
         self.targets = [dataset.targets[i] for i in indices]
 
 
-def create_benchmark(dataset_path: Path, seed: int, is_joint: bool = False):
+def create_benchmark(dataset_path: Path, seed: int, is_joint: bool = False, class_order=None):
     """
     Crea il benchmark CIFAR-100 per Avalanche, estraendo un Validation Set
     perfettamente bilanciato (50 immagini per classe).
@@ -118,6 +163,9 @@ def create_benchmark(dataset_path: Path, seed: int, is_joint: bool = False):
         dataset_path: Percorso del dataset CIFAR-100.
         seed: Seme per la riproducibilità dello split.
         is_joint: Se True, crea 1 singola experience (Joint). Se False, 10 experience (Sequential).
+        class_order: permutazione delle 100 classi (None o ordine naturale: tasks 0-9, 10-19, ...).
+            Con un ordine diverso le etichette vengono rinumerate (class_order[k] -> k), così il
+            task t contiene sempre le etichette 10t..10t+9 e il resto del codice non cambia.
     """
     train_transform = transforms.Compose([
         transforms.Pad(4, padding_mode="reflect"),
@@ -157,6 +205,10 @@ def create_benchmark(dataset_path: Path, seed: int, is_joint: bool = False):
     # 4. Creazione del benchmark Avalanche
     n_experiences = 1 if is_joint else 10
 
+    order_args = {}
+    if not is_joint and class_order is not None and list(class_order) != list(range(NUM_CLASSES)):
+        order_args = {"fixed_class_order": list(class_order), "class_ids_from_zero_from_first_exp": True}
+
     benchmark = nc_benchmark(
         train_dataset=train_subset,
         test_dataset=test_data,
@@ -164,6 +216,7 @@ def create_benchmark(dataset_path: Path, seed: int, is_joint: bool = False):
         task_labels=False,  # Class-incremental
         shuffle=False,  # False mantiene l'ordine fisso dei task (Split CIFAR-100)
         seed=seed,
+        **order_args,
     )
 
-    return benchmark, val_subset
+    return benchmark, val_subset

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,10 +34,12 @@ from avalanche_plugin.epoch_tracker import EpochTrackerPlugin
 from avalanche_plugin.results import save_avalanche_sequential_results
 from cl.results_layout import group_name
 from avalanche_plugin.utils import (
+    class_order_for_seed,
     create_benchmark,
     create_model,
     evaluate_confusion_matrix,
     evaluate_dataset,
+    remap_to_class_order,
     set_seed,
 )
 
@@ -68,6 +72,7 @@ class TrainConfig:
     lr_milestones: tuple[int, ...] = (20, 25)
     lr_gamma: float = 0.1
     seeds: tuple[int, ...] = (42, 2023, 3047)
+    natural_order_seeds: tuple[int, ...] = (42,)
     device: torch.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
@@ -105,7 +110,8 @@ def run_sequential(
         )
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    scenario, _ = create_benchmark(cfg.dataset_path, seed=seed, is_joint=False)
+    class_order = class_order_for_seed(seed, cfg.natural_order_seeds)
+    scenario, _ = create_benchmark(cfg.dataset_path, seed=seed, is_joint=False, class_order=class_order)
     num_tasks = scenario.n_experiences
     model = create_model(initialization, cfg.device, LOGGER, cfg.checkpoint_path, ROOT)
     optimizer = build_optimizer(model, cfg)
@@ -148,20 +154,27 @@ def run_sequential(
     }
     print(f"\n=======================================================")
     print(f" Strategia: {name}{suffix}  |  seed {seed}")
+    natural = class_order == list(range(100))
+    print(f" Ordine classi: {'naturale' if natural else f'{class_order[:10]} ...'}")
     print(f"=======================================================")
     strategy = build_strategy(common_args, cfg)
 
     standard_matrix: list[list[float | None]] = [[None] * num_tasks for _ in range(num_tasks)]
     task_matrix: list[list[float | None]] = [[None] * num_tasks for _ in range(num_tasks)]
-    # Split CIFAR-100 a blocchi ordinati di 10 classi
+    # Split CIFAR-100 a blocchi di 10 classi (etichette rinumerate secondo class_order)
     task_classes = [torch.arange(t * 10, (t + 1) * 10, device=cfg.device) for t in range(num_tasks)]
 
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(cfg.device)
+    train_seconds: list[float] = []
     for experience in scenario.train_stream:
         task_id = experience.current_experience
         print(f"\n=======================================================")
         print(f"  Training Task {task_id + 1}/{num_tasks}")
         print(f"=======================================================")
+        start = time.perf_counter()
         strategy.train(experience, num_workers=cfg.workers)
+        train_seconds.append(time.perf_counter() - start)
 
         print(f"\n>> Valutazione Cross-Task a fine Task {task_id + 1}...")
         for evaluated_id in range(task_id + 1):
@@ -185,7 +198,7 @@ def run_sequential(
             )
 
     print("\n>> Calcolo Confusion Matrix finale...")
-    full_test_dataset = datasets.CIFAR100(
+    full_test_dataset = remap_to_class_order(datasets.CIFAR100(
         cfg.dataset_path,
         train=False,
         download=False,
@@ -193,7 +206,7 @@ def run_sequential(
             transforms.ToTensor(),
             transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225)),
         ]),
-    )
+    ), class_order)
     conf_matrix = evaluate_confusion_matrix(
         strategy.model, full_test_dataset, cfg.device, batch_size=cfg.batch_size, num_workers=cfg.workers
     )
@@ -210,9 +223,39 @@ def run_sequential(
         model_name=cfg.model_name,
         initialization=initialization,
         confusion_matrix_arr=conf_matrix,
+        class_order=class_order,
+        extra={
+            "train_seconds_per_task": train_seconds,
+            "train_seconds_total": float(sum(train_seconds)),
+            "peak_gpu_memory_mb": (
+                torch.cuda.max_memory_allocated(cfg.device) / 1e6 if torch.cuda.is_available() else None
+            ),
+            "concurrent_runs": int(os.environ.get("CL_CONCURRENT_RUNS", "1")),
+        },
     )
     print(f"\n[Completato] JSON salvato in: {output_dir}")
     return output_dir
+
+
+def _write_json_atomic(path: Path, data: dict, attempts: int = 10) -> None:
+    """Scrive il JSON tramite file temporaneo + rename, riprovando se un'altra run lo sta scrivendo."""
+    temporary = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    for attempt in range(attempts):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.5)
+
+
+def experiment_dir(name: str, cfg: TrainConfig, initialization: str = "checkpoint", suffix: str = "") -> Path:
+    """Cartella dell'esperimento a 3 seed (usata anche da cl/run_queue.py)."""
+    return cfg.output_root / group_name(name) / (
+        f"cifar100_avalanche_{name}_{initialization}_{cfg.model_name}_3seeds{suffix}"
+    )
 
 
 def run_three_seeds(
@@ -236,9 +279,7 @@ def run_three_seeds(
     if isinstance(seeds, int):  # accetta anche un singolo seed (es. SEEDS = 42)
         seeds = [seeds]
     seeds = list(cfg.seeds if seeds is None else seeds)
-    aggregate_dir = cfg.output_root / group_name(name) / (
-        f"cifar100_avalanche_{name}_{initialization}_{cfg.model_name}_3seeds{suffix}"
-    )
+    aggregate_dir = experiment_dir(name, cfg, initialization, suffix)
     done = [s for s in seeds if (aggregate_dir / f"seed{s}" / "results.json").exists()]
     if done and not overwrite:
         raise FileExistsError(
@@ -273,7 +314,7 @@ def run_three_seeds(
         "initialization": initialization,
         "seeds": results_by_seed,
     }
-    (aggregate_dir / "results.json").write_text(json.dumps(aggregate, indent=2), encoding="utf-8")
+    _write_json_atomic(aggregate_dir / "results.json", aggregate)
     print(f"\n[Aggregato] {aggregate_dir.name}: seed presenti {present}")
     return aggregate_dir
 

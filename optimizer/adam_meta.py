@@ -16,8 +16,10 @@ Due opzioni (spente di default: senza, l'ottimizzatore è identico a prima), usa
 - renorm: dopo ogni passo ogni filtro binario viene riportato alla norma ||W - mean_filtro||
   che aveva al primo passo. L'uscita della rete non cambia (il forward è invariante alla
   scala del filtro); cambia la plasticità, che non cala più con la crescita della norma.
-  Nei run v3 la norma raddoppiava in 10 task (analyzer/latent_norms.py): quel rallentamento
+  Nei run v3 la norma raddoppiava in 10 task: quel rallentamento
   è globale, non selettivo, e si sommava alla saturazione di f_meta.
+- meta_scale: moltiplicatore di meta per parametro ({id(param): scala}), per una forza del
+  consolidamento diversa per blocco (block_meta_scale); i parametri assenti usano scala 1.
 """
 from __future__ import annotations
 
@@ -26,6 +28,26 @@ from collections.abc import Iterable
 
 import torch
 from torch import nn
+
+
+def block_meta_scale(model: nn.Module, profile: str) -> dict[int, float]:
+    """Scala di meta per i pesi binari di ogni blocco ``feature.<i>``, con media 1 sui blocchi.
+
+    "deep": da 0 (primo blocco binario) a 2 (ultimo), crescente in modo lineare;
+    "shallow": l'opposto; "uniform": 1 ovunque.
+    """
+    binary = {id(p) for p in binary_weight_params(model)}
+    blocks = {id(p): int(name.split(".")[1]) for name, p in model.named_parameters()
+              if id(p) in binary and name.startswith("feature.")}
+    order = sorted(set(blocks.values()))
+    if profile == "uniform" or len(order) < 2:
+        return {pid: 1.0 for pid in blocks}
+    if profile not in ("deep", "shallow"):
+        raise ValueError("profile deve essere 'uniform', 'deep' oppure 'shallow'")
+    ramp = {b: 2.0 * i / (len(order) - 1) for i, b in enumerate(order)}
+    if profile == "shallow":
+        ramp = {b: 2.0 - r for b, r in ramp.items()}
+    return {pid: ramp[b] for pid, b in blocks.items()}
 
 
 def binary_weight_params(model: nn.Module) -> list[nn.Parameter]:
@@ -52,6 +74,7 @@ class AdamMeta(torch.optim.Optimizer):
         standardized: bool = False,
         renorm: bool = False,
         std_eps: float = 1e-5,
+        meta_scale: dict[int, float] | None = None,
     ):
         defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, meta=meta)
         super().__init__(params, defaults)
@@ -60,6 +83,7 @@ class AdamMeta(torch.optim.Optimizer):
         self.standardized = standardized
         self.renorm = renorm
         self.std_eps = std_eps  # stesso eps della standardizzazione in HardBinaryScaledStdConv2d
+        self.meta_scale = meta_scale or {}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -100,14 +124,15 @@ class AdamMeta(torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(group["eps"])
                 step_size = group["lr"] / bias_correction1
 
-                if is_binary and group["meta"] > 0:
+                meta = group["meta"] * self.meta_scale.get(id(p), 1.0)
+                if is_binary and meta > 0:
                     centered = p - p.mean(dim=dims, keepdim=True)
                     toward_flip = torch.sign(centered) * exp_avg > 0
                     distance = centered.abs()
                     if self.standardized:
                         std = centered.pow(2).mean(dim=dims, keepdim=True).sqrt()
                         distance = distance / (std + self.std_eps)
-                    f_meta = 1.0 - torch.tanh(group["meta"] * distance) ** 2
+                    f_meta = 1.0 - torch.tanh(meta * distance) ** 2
                     update = torch.where(toward_flip, f_meta * exp_avg, exp_avg)
                 else:
                     update = exp_avg

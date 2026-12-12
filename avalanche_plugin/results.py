@@ -22,8 +22,10 @@ def save_avalanche_sequential_results(
     model_name: str = "resneta",
     initialization: str = "checkpoint",
     confusion_matrix_arr: np.ndarray | None = None,
+    class_order: list[int] | None = None,
+    extra: dict | None = None,
 ) -> None:
-    """Salva i risultati; i grafici sono generati da utils/analyze_results.py."""
+    """Salva i risultati; i grafici sono generati da analyzer/run_all_analysis.py."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -111,6 +113,7 @@ def save_avalanche_sequential_results(
         "model_name": model_name,
         "num_tasks": num_tasks,
         "classes_per_task": 10,
+        "class_order": class_order if class_order is not None else list(range(100)),
         "epochs_completed": len(loss_history),
         "total_epochs": num_tasks * epochs_per_task,
         "loss": loss_history[-1] if loss_history else None,
@@ -149,6 +152,8 @@ def save_avalanche_sequential_results(
             "accuracy_percent": class_incremental_accuracy,
         },
     }
+
+    results.update(extra or {})
 
     (output_dir / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     (output_dir / "plot_points.json").write_text(json.dumps(plot_points, indent=2), encoding="utf-8")

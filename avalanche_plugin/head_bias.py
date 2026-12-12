@@ -41,6 +41,29 @@ def weight_align(head: nn.Linear, old: list[int], new: list[int]) -> float:
     return float(gamma)
 
 
+@torch.no_grad()
+def buffer_features(strategy, head: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """Feature (ingresso di ``head``) ed etichette del buffer di replay, senza augmentation."""
+    buffer = strategy.storage_policy.buffer
+    buffer = buffer.eval() if hasattr(buffer, "eval") else buffer
+    loader = DataLoader(buffer, batch_size=strategy.eval_mb_size, shuffle=False, num_workers=0)
+    captured: list[torch.Tensor] = []
+    hook = head.register_forward_pre_hook(lambda _m, inputs: captured.append(inputs[0].detach()))
+    model = strategy.model
+    was_training = model.training
+    model.eval()
+    feats, labels = [], []
+    try:
+        for batch in loader:
+            model(batch[0].to(strategy.device))
+            feats.append(captured.pop().float())
+            labels.append(torch.as_tensor(batch[1]).long().to(strategy.device))
+    finally:
+        hook.remove()
+        model.train(was_training)
+    return torch.cat(feats), torch.cat(labels)
+
+
 class HeadBiasPlugin(SupervisedPlugin):
     def __init__(
         self,
@@ -74,29 +97,8 @@ class HeadBiasPlugin(SupervisedPlugin):
                 self._balanced_finetune(strategy, head, task)
         self.seen = sorted(set(self.seen) | set(self.current))
 
-    @torch.no_grad()
-    def _buffer_features(self, strategy, head) -> tuple[torch.Tensor, torch.Tensor]:
-        buffer = strategy.storage_policy.buffer
-        buffer = buffer.eval() if hasattr(buffer, "eval") else buffer
-        loader = DataLoader(buffer, batch_size=strategy.eval_mb_size, shuffle=False, num_workers=0)
-        captured: list[torch.Tensor] = []
-        hook = head.register_forward_pre_hook(lambda _m, inputs: captured.append(inputs[0].detach()))
-        model = strategy.model
-        was_training = model.training
-        model.eval()
-        feats, labels = [], []
-        try:
-            for batch in loader:
-                model(batch[0].to(strategy.device))
-                feats.append(captured.pop().float())
-                labels.append(torch.as_tensor(batch[1]).long().to(strategy.device))
-        finally:
-            hook.remove()
-            model.train(was_training)
-        return torch.cat(feats), torch.cat(labels)
-
     def _balanced_finetune(self, strategy, head, task: int) -> None:
-        feats, labels = self._buffer_features(strategy, head)
+        feats, labels = buffer_features(strategy, head)
         counts = torch.bincount(labels).float()
         counts = counts[counts > 0]
         params = [p for p in (head.weight, head.bias) if p is not None]
@@ -127,4 +129,4 @@ class HeadBiasPlugin(SupervisedPlugin):
               f"accuratezza sul buffer {before:.3f} -> {accuracy():.3f}")
 
 
-__all__ = ["HeadBiasPlugin", "weight_align"]
+__all__ = ["HeadBiasPlugin", "buffer_features", "weight_align"]

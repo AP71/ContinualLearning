@@ -18,10 +18,14 @@ distanza di Mahalanobis, sulle feature trasformate con Tukey (FECAM_TUKEY). FECA
 shrinkage delle covarianze (con 450 campioni per classe e 1024 dimensioni è necessario; None = scelto
 sul primo task con un hold-out), FECAM_SHRINK_OFF quello fuori diagonale,
 FECAM_NORM_COV le porta a matrici di correlazione (None = scelta con l'hold-out), FECAM_COV = "diag" tiene solo le varianze
-(0.8 MB invece di ~420 MB). Stessa proprietà di SLDA: nessun buffer, nessun training dopo il task 1.
+(0.8 MB invece di ~420 MB), FECAM_COV = "lowrank" una matrice condivisa (fissata sul task 1) più una
+correzione di rango FECAM_RANK per classe (17.7 MB con rango 32). Stessa proprietà di SLDA: nessun
+buffer, nessun training dopo il task 1.
+FLIP_TTA = True (solo FeCAM): statistiche anche sulle immagini specchiate e logit mediati su
+immagine originale e specchiata in valutazione (due passate del backbone per immagine).
 NONBINARY_ONLY = True: il task 1 non tocca i pesi binari (nessun bit flip, mai); False: si allena
 tutta la rete (bit flip solo nei task di adattamento).
-Suffisso cartella: ..._a<task>[_from<blocco>][_ranpac<dim>|_fecam[_diag][_tk<b>][_sh<g>][_so<g>][_norm|_nonorm]][_nb][_dlin][_kd<peso>].
+Suffisso cartella: ..._a<task>[_from<blocco>][_ranpac<dim>|_fecam[_diag|_lowrank<r>][_tta][_tk<b>][_sh<g>][_so<g>][_norm|_nonorm]][_nb][_dlin][_kd<peso>].
 """
 import sys
 from pathlib import Path
@@ -37,14 +41,16 @@ from cl import train_knobs
 from cl.avalanche_trainer_methods import adam, run_method
 from optimizer.adam_meta import binary_weight_params
 
-SEEDS = [2023, 3047]  # None = tutti (42, 2023, 3047); es. [42], poi [2023, 3047] per completare
+SEEDS = [3047]  # None = tutti (42, 2023, 3047); es. [42], poi [2023, 3047] per completare
 
 ADAPT_TASKS = 1  # 1 = adatta sul task 1; 0 = nessun adattamento (controllo: SLDA sul backbone ImageNet)
 ADAPT_FROM_BLOCK = 0  # 0 = adatta tutta la rete; es. 12 = solo feature[12:] + fc
 NONBINARY_ONLY = True  # True: si allenano solo parametri non binari (zero bit flip); False: tutta la rete
 HEAD = "fecam"  # "slda" | "ranpac" | "fecam" (ranpac e fecam richiedono ADAPT_TASKS <= 1)
 RP_DIM = 5000  # RanPAC: dimensione della proiezione casuale (0 = ridge sulle sole feature)
-FECAM_COV = "full"  # FeCAM: "full" (covarianza per classe) | "diag" (solo varianze)
+FECAM_COV = "full"  # FeCAM: "full" (covarianza per classe) | "diag" (solo varianze) | "lowrank"
+FECAM_RANK = 32  # FeCAM lowrank: rango della correzione per classe
+FLIP_TTA = False  # FeCAM: statistiche e valutazione anche sull'immagine specchiata
 FECAM_TUKEY = 0.5  # FeCAM: esponente della trasformazione di Tukey (1 = nessuna)
 FECAM_SHRINK = None  # FeCAM: shrinkage della diagonale gamma1 (None = scelto sul task 1 con hold-out)
 FECAM_SHRINK_OFF = 0.0  # FeCAM: shrinkage fuori diagonale gamma2
@@ -59,6 +65,8 @@ SUFFIX = (
     + (f"_from{ADAPT_FROM_BLOCK}" if ADAPT_TASKS and ADAPT_FROM_BLOCK else "")
     + ((f"_ranpac{RP_DIM}" if RP_DIM else "_ridge") if HEAD == "ranpac" else "")
     + (("_fecam" + ("_diag" if FECAM_COV == "diag" else "")
+        + (f"_lowrank{FECAM_RANK}" if FECAM_COV == "lowrank" else "")
+        + ("_tta" if FLIP_TTA else "")
         + (f"_tk{FECAM_TUKEY:g}" if FECAM_TUKEY != 0.5 else "")
         + (f"_sh{FECAM_SHRINK:g}" if FECAM_SHRINK is not None else "")
         + (f"_so{FECAM_SHRINK_OFF:g}" if FECAM_SHRINK_OFF else "")
@@ -89,6 +97,8 @@ def build_strategy(common_args, cfg):
         fecam_shrink=FECAM_SHRINK,
         fecam_shrink_off=FECAM_SHRINK_OFF,
         fecam_norm_cov=FECAM_NORM_COV,
+        fecam_rank=FECAM_RANK,
+        flip_tta=FLIP_TTA,
         drift_compensation=DRIFT if ADAPT_TASKS > 1 else "none",
         batch_size=cfg.batch_size,
         num_workers=cfg.workers,
